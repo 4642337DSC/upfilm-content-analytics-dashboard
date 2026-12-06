@@ -5,6 +5,8 @@
 // Videos and answers live outside public_html, so nothing is reachable without passing this file.
 
 const CLIENT = 'king-supermarket';
+// the PC key's sha256, written in when the page is made; a key.sha256 in the data folder overrides it
+const KEY_HASH = 'dfb5cb1d507b8964c29870cc5a3627a32806d949f277f7ae2aab17a2580cb2a8';
 $data = dirname(__DIR__, 3) . '/upfilm-boards/' . CLIENT;
 $files = "$data/files";
 $api = $_GET['api'] ?? '';
@@ -47,7 +49,8 @@ function linked($data) {
 $pc = false;
 $client = false;
 if (isset($_SERVER['HTTP_X_BOARD_KEY'])) {
-    $hash = is_file("$data/key.sha256") ? trim(file_get_contents("$data/key.sha256")) : '';
+    $hash = is_file("$data/key.sha256") ? trim(file_get_contents("$data/key.sha256"))
+        : (preg_match('/^[0-9a-f]{64}$/', KEY_HASH) ? KEY_HASH : '');
     if ($hash === '' || !hash_equals($hash, hash('sha256', $_SERVER['HTTP_X_BOARD_KEY']))) {
         stop(403, 'bad key');
     }
