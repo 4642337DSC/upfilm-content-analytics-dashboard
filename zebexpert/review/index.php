@@ -198,13 +198,13 @@ if ($api === 'write') {
         }
         if ($in['data'] !== null) {
             $in['data']['by'] = 'client';
-            if (($in['data']['issue'] ?? '') === 'final' && $in['data']['choice'] === 'ok') {   // when Accept was pressed, by the server's clock
-                $same = ($old['choice'] ?? '') === 'ok' && ($old['build'] ?? '') === ($in['data']['build'] ?? '') && !empty($old['at']);
-                $in['data']['at'] = $same ? $old['at'] : gmdate('c');
-            }
         }
     } elseif (!$pc && $c === 'comments' && $in['data'] !== null) {
         $in['data']['by'] = $old['by'] ?? 'owner';
+    }
+    if ($c === 'answers' && empty($in['merge']) && isset($in['data']['choice'])) {   // a button: when, by the server's clock
+        $in['data']['at'] = gmdate('c');
+        file_put_contents("$data/clicks.log", json_encode(['id' => $id] + $in['data'], JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
     }
     if ($in['data'] === null) {
         unset($s[$c][$id]);

@@ -202,6 +202,10 @@ if ($api === 'write') {
     } elseif (!$pc && $c === 'comments' && $in['data'] !== null) {
         $in['data']['by'] = $old['by'] ?? 'owner';
     }
+    if ($c === 'answers' && empty($in['merge']) && isset($in['data']['choice'])) {   // a button: when, by the server's clock
+        $in['data']['at'] = gmdate('c');
+        file_put_contents("$data/clicks.log", json_encode(['id' => $id] + $in['data'], JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+    }
     if ($in['data'] === null) {
         unset($s[$c][$id]);
     } elseif (!empty($in['merge'])) {
