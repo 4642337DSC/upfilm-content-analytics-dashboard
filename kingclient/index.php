@@ -190,6 +190,10 @@ if ($api === 'write') {
         }
         if ($in['data'] !== null) {
             $in['data']['by'] = 'client';
+            if (($in['data']['issue'] ?? '') === 'final' && $in['data']['choice'] === 'ok') {   // when Accept was pressed, by the server's clock
+                $same = ($old['choice'] ?? '') === 'ok' && ($old['build'] ?? '') === ($in['data']['build'] ?? '') && !empty($old['at']);
+                $in['data']['at'] = $same ? $old['at'] : gmdate('c');
+            }
         }
     } elseif (!$pc && $c === 'comments' && $in['data'] !== null) {
         $in['data']['by'] = $old['by'] ?? 'owner';
