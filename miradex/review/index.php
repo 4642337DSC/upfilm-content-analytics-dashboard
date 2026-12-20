@@ -190,8 +190,10 @@ if ($api === 'write') {
                 stop(403, 'too many comments');
             }
         } else {
-            if (!preg_match('#^(final|rework)--[A-Za-z0-9._-]{1,100}$#', $id) || $in['data'] === null
-                || !in_array($in['data']['choice'] ?? null, ['', 'ok', 'rework'], true)) {
+            $yt = preg_match('#^youtube--[A-Za-z0-9._-]{1,100}$#', $id) === 1;     // Upload to YouTube (long form, 20 Dec 2026)
+            if (!($yt || preg_match('#^(final|rework)--[A-Za-z0-9._-]{1,100}$#', $id)) || $in['data'] === null
+                || !in_array($in['data']['choice'] ?? null, $yt ? ['', 'upload'] : ['', 'ok', 'rework'], true)
+                || ($yt && !empty($old['url']))) {                                    // once on YouTube, the row is the PC's
                 stop(403, 'not through the link');
             }
             $in['data'] = array_intersect_key($in['data'], array_flip(['round', 'video', 'issue', 'choice', 'note', 'build', 'at']));
