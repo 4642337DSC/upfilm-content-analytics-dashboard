@@ -44,6 +44,77 @@ function linked($data) {
     return is_string($token) && $token !== '' && $hash !== '' && hash_equals($hash, hash('sha256', $token)) ? $token : '';
 }
 
+// ---- the Google script (factory/pages/drive_copy.gs): accepted finals only, its own key, nothing else ----
+$finals = "$data/finals";
+
+function manifests($finals) {
+    $list = [];
+    foreach (glob("$finals/*.json") ?: [] as $p) {
+        $m = json_decode(file_get_contents($p), true);
+        if (is_array($m)) {
+            $list[$m['video']] = $m;
+        }
+    }
+    return $list;
+}
+
+// the manifest, when the client accepted exactly the cut the board shows and this file is
+function accepted_final($data, $files, $m) {
+    $row = (rows($data)['answers'] ?? [])['final--' . $m['video']] ?? null;
+    $board = is_file("$files/board.json") ? json_decode(file_get_contents("$files/board.json"), true) : null;
+    foreach ($board['videos'] ?? [] as $v) {
+        if ((string)($v['video'] ?? '') === $m['video']) {
+            return $row && ($row['choice'] ?? '') === 'ok' && ($row['build'] ?? '') === $m['build']
+                && ($v['build'] ?? '') === $m['build'] && ($row['copied'] ?? '') !== $m['build'];
+        }
+    }
+    return false;
+}
+
+function rows($data) {
+    return is_file("$data/state.json") ? (json_decode(file_get_contents("$data/state.json"), true) ?: []) : [];
+}
+
+function drop_final($finals, $video) {
+    $m = manifests($finals)[$video] ?? null;
+    if ($m) {
+        @unlink("$finals/{$m['part']}.mp4");
+        @unlink("$finals/$video.json");
+    }
+}
+
+if (isset($_SERVER['HTTP_X_SCRIPT_KEY'])) {
+    $hash = is_file("$data/script.sha256") ? trim(file_get_contents("$data/script.sha256")) : '';
+    if ($hash === '' || !hash_equals($hash, hash('sha256', $_SERVER['HTTP_X_SCRIPT_KEY']))) {
+        stop(403, 'bad key');
+    }
+    $all = manifests($finals);
+    if ($api === 'finals') {
+        out(['finals' => array_values(array_filter($all, fn($m) => accepted_final($data, $files, $m)))]);
+    }
+    $m = $all[(string)($_GET['video'] ?? '')] ?? null;
+    if (!$m || !accepted_final($data, $files, $m)) {
+        stop(404, 'nothing accepted');
+    }
+    if ($api === 'finalget') {
+        send("$finals/{$m['part']}.mp4");
+    }
+    if ($api === 'finalcopied' && $_SERVER['REQUEST_METHOD'] === 'POST' && ($_GET['build'] ?? '') === $m['build']) {
+        $lock = fopen("$data/state.lock", 'c');
+        flock($lock, LOCK_EX);
+        $s = rows($data);
+        $s['answers']['final--' . $m['video']]['copied'] = $m['build'];
+        $json = json_encode($s, JSON_UNESCAPED_UNICODE);
+        if (file_put_contents("$data/state.tmp", $json) !== strlen($json) || !rename("$data/state.tmp", "$data/state.json")) {
+            stop(500, 'could not save');
+        }
+        flock($lock, LOCK_UN);
+        drop_final($finals, $m['video']);
+        out(['ok' => true]);
+    }
+    stop(400, 'bad request');
+}
+
 $pc = false;
 $client = false;
 if (isset($_SERVER['HTTP_X_BOARD_KEY'])) {
@@ -265,6 +336,66 @@ if (in_array($api, ['files', 'upload', 'remove'], true)) {
         stop(400, 'the upload arrived incomplete');
     }
     rename("$files/$name.part", "$files/$name");
+    out(['ok' => true]);
+}
+
+if (in_array($api, ['setscriptkey', 'finalput', 'finaldone', 'finaldrop'], true)) {
+    if (!$pc) {
+        stop(403, 'for the editing PC');
+    }
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST' || (!is_dir($finals) && !mkdir($finals, 0700, true))) {
+        stop(400, 'bad request');
+    }
+    if ($api === 'setscriptkey') {
+        $hash = trim((string)file_get_contents('php://input', false, null, 0, 200));
+        if (!preg_match('/^[0-9a-f]{64}$/', $hash) || file_put_contents("$data/script.sha256", $hash) !== 64) {
+            stop(500, 'could not save');
+        }
+        out(['ok' => true]);
+    }
+    $good = fn($s) => is_string($s) && preg_match('/^[A-Za-z0-9_-]{1,100}$/', $s) === 1;
+    if ($api === 'finaldrop') {
+        if ($good($_GET['video'] ?? null)) {
+            drop_final($finals, $_GET['video']);
+        }
+        out(['ok' => true]);
+    }
+    if ($api === 'finalput') {
+        $name = $_GET['name'] ?? '';
+        if (!$good($name)) {
+            stop(400, 'bad request');
+        }
+        $part = "$finals/$name.part";
+        if (is_file("$finals/$name.mp4")) {
+            out(['size' => filesize("$finals/$name.mp4")]);
+        }
+        clearstatcache();
+        $size = is_file($part) ? filesize($part) : 0;
+        if ((int)($_GET['offset'] ?? -1) === $size) {
+            file_put_contents($part, file_get_contents('php://input'), FILE_APPEND);
+            clearstatcache();
+            $size = is_file($part) ? filesize($part) : 0;
+        }
+        out(['size' => $size]);
+    }
+    $m = json_decode((string)file_get_contents('php://input', false, null, 0, 5000), true);
+    if (!$good($m['video'] ?? null) || !$good($m['part'] ?? null)) {
+        stop(400, 'bad request');
+    }
+    $file = "$finals/{$m['part']}.mp4";
+    if (!is_file($file)) {
+        $part = "$finals/{$m['part']}.part";
+        if (!is_file($part) || filesize($part) !== ($m['size'] ?? -1) || md5_file($part) !== ($m['md5'] ?? '')) {
+            @unlink($part);
+            stop(400, 'the upload arrived incomplete');
+        }
+        rename($part, $file);
+    }
+    $old = manifests($finals)[$m['video']] ?? null;
+    if ($old && $old['part'] !== $m['part']) {
+        @unlink("$finals/{$old['part']}.mp4");
+    }
+    file_put_contents("$finals/{$m['video']}.json", json_encode($m, JSON_UNESCAPED_UNICODE));
     out(['ok' => true]);
 }
 
