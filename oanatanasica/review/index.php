@@ -85,10 +85,124 @@ function drop_final($finals, $video) {
     }
 }
 
+// ---- a client's change request, answered by Claude while the PC is off (22 Dec 2026) ----
+// packs/<video>.json comes from the PC (factory/client_pack.py), proposals/<video>.json from the Google script. Both are
+// for Stefan, the PC and the script only: the client link never reads them.
+$packs = "$data/packs";
+$proposals = "$data/proposals";
+
+function good_video($v) {
+    return is_string($v) && preg_match('/^[A-Za-z0-9_-]{1,100}$/', $v) === 1;
+}
+
+function read_json($path) {
+    $d = is_file($path) ? json_decode(file_get_contents($path), true) : null;
+    return is_array($d) ? $d : null;
+}
+
+function save_json($path, $value) {
+    $dir = dirname($path);
+    $json = json_encode($value, JSON_UNESCAPED_UNICODE);
+    if ($json === false || (!is_dir($dir) && !mkdir($dir, 0700, true))
+        || file_put_contents("$path.tmp", $json) !== strlen($json) || !rename("$path.tmp", $path)) {
+        stop(500, 'could not save');
+    }
+}
+
+// the client's open Rework press on the version the board shows, or null
+function open_press($data, $files, $video) {
+    $row = (rows($data)['answers'] ?? [])["rework--$video"] ?? null;
+    if (!$row || ($row['choice'] ?? '') !== 'rework' || !empty($row['picked'])) {
+        return null;
+    }
+    foreach (read_json("$files/board.json")['videos'] ?? [] as $v) {
+        if ((string)($v['video'] ?? '') === $video) {
+            return ($row['build'] ?? '') !== '' && ($row['build'] ?? '') === ($v['build'] ?? '') ? $row : null;
+        }
+    }
+    return null;
+}
+
+// the change this comment asked for is in the version on the board already (the rule of changeMade in board.html)
+function change_made($c, $build) {
+    $cut = (int)(explode('-', (string)$build)[1] ?? 0);
+    $said = [$c['at'] ?? ''];
+    foreach ($c['replies'] ?? [] as $r) {
+        if (($r['by'] ?? '') === 'client') {
+            $said[] = $r['at'] ?? '';
+        }
+    }
+    foreach ($said as $at) {
+        $t = strtotime((string)$at);
+        if ($t === false || $t >= $cut) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the proposal that answers exactly this press, or null
+function current_proposal($proposals, $video, $press) {
+    $p = read_json("$proposals/$video.json");
+    return $p && $press && ($p['build'] ?? '') === $press['build'] && ($p['press'] ?? '') === ($press['at'] ?? '') ? $p : null;
+}
+
 if (isset($_SERVER['HTTP_X_SCRIPT_KEY'])) {
     $hash = is_file("$data/script.sha256") ? trim(file_get_contents("$data/script.sha256")) : '';
     if ($hash === '' || !hash_equals($hash, hash('sha256', $_SERVER['HTTP_X_SCRIPT_KEY']))) {
         stop(403, 'bad key');
+    }
+    if ($api === 'requests') {              // change requests with a pack and no proposal yet
+        $list = [];
+        foreach (glob("$packs/*.json") ?: [] as $p) {
+            $video = basename($p, '.json');
+            $press = open_press($data, $files, $video);
+            if ($press && !current_proposal($proposals, $video, $press)
+                && (read_json($p)['build'] ?? '') === $press['build']) {
+                $list[] = ['video' => $video, 'build' => $press['build'], 'press' => $press['at'] ?? ''];
+            }
+        }
+        out(['requests' => $list]);
+    }
+    if ($api === 'request' || $api === 'propose') {
+        $video = $_GET['video'] ?? '';
+        $press = good_video($video) ? open_press($data, $files, $video) : null;
+        if (!$press) {
+            stop(404, 'no open request');
+        }
+        if ($api === 'request') {
+            $s = rows($data);
+            $board = read_json("$files/board.json") ?? [];
+            $round = $board['round'] ?? '';
+            foreach ($board['videos'] ?? [] as $v) {
+                if ((string)($v['video'] ?? '') === $video && !empty($v['round'])) {
+                    $round = $v['round'];
+                }
+            }
+            $said = [];
+            foreach ($s['comments'] ?? [] as $id => $c) {
+                $of = (string)($c['video'] ?? '');
+                if (($of === $video || $of === 'general') && ($c['round'] ?? '') === $round) {
+                    $said[] = ['id' => (string)$id, 't' => $of === 'general' ? null : ($c['t'] ?? null), 'text' => $c['text'] ?? '',
+                               'general' => $of === 'general', 'strokes' => $c['strokes'] ?? [],
+                               'made' => $of !== 'general' && change_made($c, $press['build'])];
+                }
+            }
+            $new = array_values(array_filter($said, fn($c) => !$c['made'] && !$c['general']));
+            if ($new) {                // sent back without a new comment: the earlier ones are all there is to go by
+                $said = array_values(array_filter($said, fn($c) => !$c['made']));
+            }
+            out(['pack' => read_json("$packs/$video.json"), 'press' => $press['at'] ?? '', 'comments' => $said]);
+        }
+        $in = json_decode((string)file_get_contents('php://input', false, null, 0, 300000), true);
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !is_array($in) || !is_array($in['items'] ?? null)
+            || ($in['press'] ?? null) !== ($press['at'] ?? '')) {
+            stop(400, 'bad request');
+        }
+        save_json("$proposals/$video.json", ['video' => $video, 'build' => $press['build'], 'press' => $press['at'] ?? '',
+            'state' => 'ready', 'made' => gmdate('c'), 'summary' => (string)($in['summary'] ?? ''),
+            'problem' => (string)($in['problem'] ?? ''), 'items' => $in['items']]);
+        out(['ok' => true]);
     }
     $all = manifests($finals);
     if ($api === 'finals') {
@@ -150,12 +264,152 @@ if (isset($_SERVER['HTTP_X_BOARD_KEY'])) {
                 stop(401, 'signed out');
             }
             if (!is_user_logged_in()) {
-                header('Location: ' . wp_login_url(home_url('/clients/' . 'oanatanasica/review/')));
+                $back = good_video($_GET['proposal'] ?? null) ? '?proposal=' . $_GET['proposal'] : '';
+                header('Location: ' . wp_login_url(home_url('/clients/oanatanasica/review/' . $back)));
                 exit;
             }
             stop(403, 'this board is for the administrator');
         }
     }
+}
+
+// ---- Claude's proposal: Stefan reads, corrects and approves it; the PC picks the approved one up ----
+if (isset($_GET['proposal']) || in_array($api, ['packput', 'proposals', 'proposalok', 'proposaltaken'], true)) {
+    if ($client) {
+        if ($api !== '') {
+            stop(403, 'not through the link');
+        }
+        require_once $_SERVER['DOCUMENT_ROOT'] . '/wp-load.php';      // Stefan, signed out, with the client's link in this browser
+        $back = good_video($_GET['proposal']) ? '?proposal=' . $_GET['proposal'] : '';
+        header('Location: ' . wp_login_url(home_url('/clients/oanatanasica/review/' . $back)));
+        exit;
+    }
+    if ($api === 'packput' || $api === 'proposaltaken' || $api === 'proposals') {
+        if (!$pc) {
+            stop(403, 'for the editing PC');
+        }
+        if ($api === 'proposals') {
+            $list = [];
+            foreach (glob("$proposals/*.json") ?: [] as $p) {
+                $video = basename($p, '.json');
+                $got = current_proposal($proposals, $video, open_press($data, $files, $video));
+                if ($got) {
+                    $list[] = $got;
+                }
+            }
+            out(['proposals' => $list]);
+        }
+        $video = $_GET['video'] ?? '';
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !good_video($video)) {
+            stop(400, 'bad request');
+        }
+        if ($api === 'proposaltaken') {
+            $p = read_json("$proposals/$video.json");
+            if (!$p || ($p['state'] ?? '') !== 'approved' || ($p['press'] ?? '') !== ($_GET['press'] ?? null)) {
+                stop(404, 'no such proposal');
+            }
+            save_json("$proposals/$video.json", ['state' => 'taken', 'taken' => gmdate('c')] + $p);
+            out(['ok' => true]);
+        }
+        $body = (string)file_get_contents('php://input');
+        $pack = json_decode($body, true);
+        if (sha1($body) !== ($_SERVER['HTTP_X_SHA1'] ?? '') || !is_array($pack) || ($pack['video'] ?? null) !== $video) {
+            stop(400, 'the upload arrived incomplete');
+        }
+        save_json("$packs/$video.json", $pack);
+        $shown = array_map(fn($v) => (string)($v['video'] ?? ''), read_json("$files/board.json")['videos'] ?? []);
+        foreach (glob("$packs/*.json") ?: [] as $old) {          // a video that left the board needs no pack any more
+            if ($shown && basename($old, '.json') !== $video && !in_array(basename($old, '.json'), $shown, true)) {
+                @unlink($old);
+            }
+        }
+        out(['ok' => true]);
+    }
+    $video = (string)($_GET['proposal'] ?? $_GET['video'] ?? '');
+    $p = good_video($video) ? current_proposal($proposals, $video, open_press($data, $files, $video)) : null;
+    if ($api === 'proposalok') {
+        // the custom header cannot be sent by another site's form
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST' || ($_SERVER['HTTP_X_BOARD_PAGE'] ?? '') !== '1') {
+            stop(400, 'bad request');
+        }
+        $in = json_decode((string)file_get_contents('php://input', false, null, 0, 300000), true);
+        if (!$p || !is_array($in) || ($in['press'] ?? null) !== $p['press'] || ($p['state'] ?? '') !== 'ready') {
+            stop(409, 'this request has changed: open the page again');
+        }
+        $mine = is_array($in['items'] ?? null) ? $in['items'] : [];
+        $on = 0;
+        foreach ($p['items'] as $i => $item) {
+            $m = $mine[$item['comment_id']] ?? null;
+            $text = is_array($m) ? trim((string)($m['text'] ?? '')) : '';
+            $p['items'][$i]['on'] = is_array($m) && !empty($m['on']) && $text !== '';
+            $p['items'][$i]['do'] = $text;
+            $on += $p['items'][$i]['on'] ? 1 : 0;
+        }
+        $note = trim((string)($in['note'] ?? ''));
+        if (!$on && $note === '') {
+            stop(400, 'nothing is ticked');
+        }
+        save_json("$proposals/$video.json", ['state' => 'approved', 'approved' => gmdate('c'), 'note' => $note] + $p);
+        out(['ok' => true]);
+    }
+    proposal_page($video, $p);
+}
+
+function proposal_page($video, $p) {
+    $e = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $kinds = ['change' => 'Can be done', 'footage' => 'Needs other footage', 'question' => 'Unclear'];
+    header('Content-Type: text/html; charset=utf-8');
+    header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'");
+    echo '<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        . '<title>' . $e($video) . ': requested changes</title><style>'
+        . ':root{color-scheme:light dark;--bg:#fff;--ink:#1a1a1a;--soft:#666;--line:#ddd;--box:#f6f6f4;--go:#1c6b48}'
+        . '@media(prefers-color-scheme:dark){:root{--bg:#161616;--ink:#eee;--soft:#a5a5a5;--line:#383838;--box:#212121;--go:#2f8f63}}'
+        . '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}'
+        . 'main{max-width:680px;margin:0 auto;padding:24px 16px 48px}h1{font-size:22px;margin:0 0 4px}p{margin:0 0 12px}'
+        . '.soft{color:var(--soft)}section{border-top:1px solid var(--line);padding:18px 0}blockquote{margin:0 0 10px;font-size:17px;'
+        . 'overflow-wrap:anywhere}.k{font-size:14px;color:var(--soft);display:flex;gap:12px;align-items:center;margin-bottom:6px;flex-wrap:wrap}'
+        . 'textarea{width:100%;font:inherit;color:inherit;background:var(--box);border:1px solid var(--line);border-radius:8px;padding:10px;'
+        . 'resize:vertical;field-sizing:content;min-height:76px}label{display:inline-flex;gap:8px;align-items:center;min-height:44px}'
+        . 'input[type=checkbox]{width:20px;height:20px}button{font:inherit;font-weight:600;color:#fff;background:var(--go);border:0;'
+        . 'border-radius:8px;padding:13px 20px;min-height:48px;cursor:pointer}button:disabled{opacity:.5}'
+        . ':focus-visible{outline:3px solid #5b9dff;outline-offset:2px}</style><main>';
+    if (!$p) {
+        echo '<h1>' . $e($video) . '</h1><p>There is no open proposal for this video. The client may have taken the request back, '
+            . 'or a new version is already on the board.</p></main>';
+        exit;
+    }
+    $state = $p['state'];
+    echo '<h1>' . $e($video) . ': requested changes</h1><p class="soft">' . $e($p['summary']) . '</p>';
+    if ($p['problem'] !== '') {
+        echo '<p><strong>Claude could not prepare this one:</strong> ' . $e($p['problem']) . ' Write what to do yourself.</p>';
+    }
+    if ($state !== 'ready') {
+        echo '<p><strong>' . ($state === 'taken' ? 'Approved, and your PC has it.' : 'Approved. Your PC takes it when it is on.') . '</strong></p>';
+    }
+    $off = $state === 'ready' ? '' : ' disabled';
+    foreach ($p['items'] as $i => $item) {
+        $t = isset($item['t']) ? sprintf('%d:%04.1f', intdiv((int)$item['t'], 60), fmod((float)$item['t'], 60)) : 'Whole video';
+        $on = $item['on'] ?? ($item['kind'] !== 'question');
+        echo '<section data-id="' . $e($item['comment_id']) . '"><blockquote>' . $e($item['asked'] !== '' ? $item['asked'] : '(a drawing, no text)')
+            . '</blockquote><div class="k"><span>' . $e($t) . '</span><span>' . $e($kinds[$item['kind']] ?? '') . '</span></div>'
+            . '<textarea aria-label="What to do"' . $off . '>' . $e($item['do'] ?? $item['proposal']) . '</textarea>'
+            . '<label><input type="checkbox"' . ($on ? ' checked' : '') . $off . '> Make this change</label></section>';
+    }
+    echo '<section><p><label for="note">Anything else for Claude?</label></p><textarea id="note"' . $off . '>' . $e($p['note'] ?? '')
+        . '</textarea></section>';
+    if ($state === 'ready') {
+        echo '<button id="ok">Approve these changes</button> <p class="soft" id="said" role="status" style="margin-top:12px">'
+            . 'You see the finished video before the client does.</p><script>const P=' . json_encode(['video' => $video, 'press' => $p['press']],
+                JSON_HEX_TAG | JSON_HEX_AMP) . ';const b=document.getElementById("ok"),s=document.getElementById("said");'
+            . 'b.onclick=async()=>{const items={};document.querySelectorAll("section[data-id]").forEach(x=>{items[x.dataset.id]='
+            . '{text:x.querySelector("textarea").value,on:x.querySelector("input").checked}});b.disabled=true;s.textContent="Saving...";'
+            . 'try{const r=await fetch("?api=proposalok&video="+encodeURIComponent(P.video),{method:"POST",headers:{"Content-Type":'
+            . '"application/json","X-Board-Page":"1"},body:JSON.stringify({press:P.press,items,note:document.getElementById("note").value})});'
+            . 'const d=await r.json();if(!r.ok)throw new Error(d.error);location.reload()}catch(e){b.disabled=false;'
+            . 's.textContent="Not saved: "+e.message}};</script>';
+    }
+    echo '</main></html>';
+    exit;
 }
 
 // ---- the board's files ----
